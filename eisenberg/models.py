@@ -197,7 +197,10 @@ class MotionEvent(BaseModel):
     thumbnail_url: str | None = Field(None, alias="thumbnailUrl")
     content_type: str | None = Field(None, alias="contentType")
     media_meta: MediaMeta | None = Field(None, alias="mediaMeta")
-    active_mode: ArloMode | None = Field(None, alias="activeMode")
+    # A standard mode, or one gateway's custom mode key, as on the modeChange
+    # event from the same feed (#39). Typed as the three standard modes, a
+    # custom mode made every motion event fail to parse and get dropped.
+    active_mode: str | None = Field(None, alias="activeMode")
     utc_created_date: int = Field(alias="utcCreatedDate")
     date: str | None = None
     time_zone: str | None = Field(None, alias="timeZone")
@@ -531,6 +534,9 @@ _DOORBELL_DEVICE_TYPE = "doorbell"
 # Arlo deviceType of an all-in-one sensor (MS1001). Matched lowercased.
 _SENSOR_DEVICE_TYPE = "sensors"
 
+# Arlo deviceType of a chime (Chime 2, AC2001A). Matched lowercased.
+_CHIME_DEVICE_TYPE = "chime"
+
 
 class DeviceInfo(BaseModel):
     """Device info from the devices list API."""
@@ -584,6 +590,13 @@ class DeviceInfo(BaseModel):
         """True for an all-in-one sensor (MS1001): no camera, publishes its
         contact and battery state as resource `sensors/<id>`."""
         return (self.device_type or "").lower() == _SENSOR_DEVICE_TYPE
+
+    @property
+    def is_chime(self) -> bool:
+        """True for a chime (AC2001A): an indoor speaker that rings for a
+        doorbell and can sound a siren. No camera, no motion sensor, no
+        spotlight, mains-powered; it publishes as resource `chimes/<id>`."""
+        return (self.device_type or "").lower() == _CHIME_DEVICE_TYPE
 
     @property
     def camera_resource_filter(self) -> str:

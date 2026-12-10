@@ -38,6 +38,17 @@ class SessionExpiredError(AuthenticationError):
     """Token expired, re-auth needed."""
 
 
+class AuthServiceError(EisenbergError):
+    """Arlo's /api/auth answered with an error that is no verdict.
+
+    Any JSON error code other than 401, the one answer Arlo gives for
+    rejected credentials and the only one pyaarlo does not retry: a server
+    fault, not a ruling on the password. Like TransientAPIError it is
+    deliberately NOT under AuthenticationError, so a passing fault does not
+    tear the config entry down into a reauth.
+    """
+
+
 class RateLimitedError(EisenbergError):
     """Arlo is rate-limiting requests. Back off and retry later."""
 
@@ -65,3 +76,15 @@ class APIError(EisenbergError):
 
 class MQTTConnectionError(EisenbergError):
     """Failed to connect or maintain MQTT WebSocket connection."""
+
+
+class MQTTAuthError(MQTTConnectionError):
+    """The broker refused the session: CONNACK 4 or 5.
+
+    The MQTT password is the Arlo token, so this is Arlo's broker answering
+    the same thing a 2015 answers on REST: the token is no longer valid.
+    """
+
+    def __init__(self, return_code: int) -> None:
+        self.return_code = return_code
+        super().__init__(f"MQTT broker refused the token (CONNACK rc={return_code})")

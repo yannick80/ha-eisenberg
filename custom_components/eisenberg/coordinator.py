@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import time
 from datetime import datetime, timedelta
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -25,19 +26,20 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.event import async_track_time_interval
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from eisenberg import (
     EVENT_STREAM_URL,
     AuthenticationError,
+    AuthServiceError,
     DeviceInfo,
     EisenbergClient,
     MfaRequired,
+    MQTTAuthError,
     MQTTEventStream,
     RateLimitedError,
     SessionExpiredError,
     SSEEventStream,
-    TransientAPIError,
 )
 from eisenberg.models import (
     CUSTOM_MODE,
@@ -62,6 +64,7 @@ from eisenberg.mqtt import EventHandler, TopicRouter, topic_matches
 from eisenberg.redact import loggable
 
 from .const import (
+    ARLO_UNREACHABLE,
     CONF_DEVICE_ID,
     CONF_MEDIA_DIR,
     CONF_MEDIA_RETENTION_DAYS,
@@ -176,6 +179,9 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # one into existence and leave an orphan listening in the background.
         self._mqtt_lock = asyncio.Lock()
         self._reconnect_task: asyncio.Task[None] | None = None
+        # Whether a stream has been up before: every later connect follows a
+        # gap whose events were lost, and re-reads what it can (review I6).
+        self._mqtt_connected_before = False
         # SSE supplement, open only while the broker leaves a device resource
         # uncovered (issue #38). _sse_resources maps each such resource
         # ("cameras/<id>") to its device's xCloudId — the only frames SSE
@@ -187,6 +193,9 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # not recover it. Blocks further Arlo calls until a login succeeds, so
         # a dead session cannot be retried into a rate-limit lockout (#35).
         self._auth_is_dead = False
+        # The silent login in flight, if any. Every path that needs a new
+        # token awaits this one instead of starting its own (review P6).
+        self._login_task: asyncio.Task[None] | None = None
 
         # Entity state — updated by MQTT handlers.
         self.device_states: dict[str, DeviceState] = {}
@@ -206,6 +215,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # expired or while the camera is disarmed (no live snapshots
         # possible from the cloud in that state).
         self.image_bytes: dict[str, bytes] = {}
+        # One lock per device for its media downloads, which run off the
+        # event pipeline (review I5): a device's images and clips still land,
+        # and its eisenberg_media events still fire, in arrival order.
+        self._media_locks: dict[str, asyncio.Lock] = {}
         self.motion_events: dict[str, MotionEvent] = {}  # device_id -> last event
         # device_id -> number of doorbell presses seen this session. A counter,
         # not a flag: entities compare it with the last value they acted on, so
@@ -228,13 +241,28 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         and each carries an MQTT subscription) but must never become cameras:
         a base has no stream/snapshot, so its camera entity fails every
         startStream (issue #24, DirkWeber1972's VMB4000). All-in-one sensors
-        are not cameras either; they live in `contact_sensors`."""
-        return [d for d in self._devices if not d.is_base_station and not d.is_sensor]
+        are not cameras either; they live in `contact_sensors`, and nor are
+        chimes, which live in `chimes`."""
+        return [
+            d
+            for d in self._devices
+            if not d.is_base_station and not d.is_sensor and not d.is_chime
+        ]
 
     @property
     def contact_sensors(self) -> list[DeviceInfo]:
         """All-in-one sensors (MS1001): a contact sensor and a battery each."""
         return [d for d in self._devices if d.is_sensor]
+
+    @property
+    def chimes(self) -> list[DeviceInfo]:
+        """Chimes (AC2001A): a siren, signal strength and connectivity each.
+
+        A chime has no stream, no motion or AI detection, no spotlight and
+        no battery. As a camera it got all of those, none of which ever
+        worked, and its startup snapshot request earned an Arlo error 4000
+        ("Resource not found")."""
+        return [d for d in self._devices if d.is_chime]
 
     @property
     def doorbells(self) -> list[DeviceInfo]:
@@ -292,6 +320,50 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._auth_is_dead = False
         _LOGGER.info("Silent login complete; mqtt_url=%s", self.client.mqtt_url)
         await self._save_cookies()
+
+    async def _login_shared(self) -> None:
+        """Silent login, at most one at a time; latecomers share its outcome.
+
+        Three cameras opened right after Arlo killed the session used to get
+        three 2015s and run three full logins side by side, with the health
+        tick's refresh possibly a fourth: the login burst #35 warns about.
+        """
+        task = self._login_task
+        if task is None or task.done():
+            task = asyncio.get_running_loop().create_task(self._login_silent())
+            # Retrieve the outcome even if every waiter was cancelled, so a
+            # failure is not reported again as "never retrieved".
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            self._login_task = task
+        await asyncio.shield(task)
+
+    async def _recover_session(self, op_name: str, rejected_token: str | None) -> None:
+        """Replace a token Arlo has rejected, or give up and ask the user.
+
+        `rejected_token` is the token the failed call presented. If another
+        path has replaced it since, there is nothing to do but retry. The
+        relogin is shared with every other caller (see _login_shared).
+
+        When it fails, the session is dead and only the user can revive it,
+        so the reauth flow is started and ConfigEntryAuthFailed raised. Other
+        failures (Arlo not reached) propagate untouched: no verdict, no
+        reauth.
+        """
+        if self._auth_is_dead:
+            raise ConfigEntryAuthFailed("Arlo rejected this session; re-authenticate to continue")
+        if self.client.token != rejected_token:
+            _LOGGER.debug("Token already replaced since %s was rejected; retrying", op_name)
+            return
+        _LOGGER.warning("Arlo rejected token during %s — re-logging in", op_name)
+        try:
+            await self._login_shared()
+        except (AuthenticationError, AuthServiceError, RateLimitedError) as err:
+            # MfaRequired is an AuthenticationError, so it lands here too.
+            # AuthServiceError is no verdict, but there is no working token
+            # left either, and a login that keeps failing must not be
+            # retried by every call that comes along (#35).
+            self._mark_auth_dead(op_name, err)
+            raise ConfigEntryAuthFailed(str(err)) from err
 
     async def _seed_image_cache_from_disk(self) -> None:
         """Load the newest archived JPEG per device into image_bytes.
@@ -436,11 +508,25 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         case of 90 minutes (#35), and said he was not claiming a defect from
         it; he had found the reason the token in that same report expired.
 
-        Entities get their update; the schedule is left alone.
+        Entities get their update; the schedule is left alone. So is their
+        availability: it follows the event stream (see _set_event_stream_up),
+        and forcing it on with every frame (an SSE frame, a REST reply) kept
+        entities "available" through an MQTT outage (review I6).
         """
         self.data = self.data or {}
-        self.last_update_success = True
         self.async_update_listeners()
+
+    @property
+    def _mqtt_expected(self) -> bool:
+        """Whether this account has an event stream to keep up at all."""
+        return bool(self.client.mqtt_url and self._devices)
+
+    def _set_event_stream_up(self) -> None:
+        """The stream is (back) up: entities are live again."""
+        if not self.last_update_success:
+            self.last_update_success = True
+            self.last_exception = None
+            self.async_update_listeners()
 
     async def call_with_session_retry[T](
         self,
@@ -456,7 +542,11 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         We surface that as SessionExpiredError from the client, catch it
         here, force a silent relogin via the trust cookie, and retry the
-        same call once.
+        same call once. Background work (the base-station ping, the device
+        refresh) goes through here too: a token killed server-side used to
+        stay dead until the token's age alone triggered the next login, up to
+        90 minutes later, with every hub shown unreachable meanwhile (review
+        I3).
 
         When the relogin fails too, the session is dead and only the user can
         revive it, so the reauth flow is started from here. The previous
@@ -478,19 +568,11 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self._auth_is_dead:
             raise ConfigEntryAuthFailed("Arlo rejected this session; re-authenticate to continue")
+        token = self.client.token
         try:
             return await op()
         except SessionExpiredError:
-            _LOGGER.warning(
-                "Arlo rejected token during %s — re-logging in and retrying once",
-                op_name,
-            )
-            try:
-                await self._login_silent()
-            except (AuthenticationError, RateLimitedError) as err:
-                # MfaRequired is an AuthenticationError, so it lands here too.
-                self._mark_auth_dead(op_name, err)
-                raise ConfigEntryAuthFailed(str(err)) from err
+            await self._recover_session(op_name, token)
             return await op()
 
     def _mark_auth_dead(self, op_name: str, err: Exception) -> None:
@@ -699,10 +781,22 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 headers_factory=self.client.event_stream_headers,
                 http_session=self._http_session,
                 on_event=self._handle_sse_event,
+                on_logout=self._handle_sse_logout,
                 backoff=SSE_RECONNECT_BACKOFF,
                 read_timeout=SSE_READ_TIMEOUT,
             )
             self._sse.start()
+
+    async def _handle_sse_logout(self) -> None:
+        """Arlo logged the SSE stream out; check the token before it reconnects.
+
+        A logout follows our own token refresh, or a login elsewhere that
+        killed the token. The stream would reconnect with a dead token and be
+        refused on every retry. Re-reading the device list answers 2015 on a
+        dead token, which re-logs in (review I3); on a live one it is a plain
+        read.
+        """
+        await self._refresh_device_properties()
 
     async def _handle_sse_event(self, payload: dict[str, Any]) -> None:
         """Route one SSE frame through the MQTT handlers, if it fills a gap.
@@ -832,6 +926,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._http_session = aiohttp.ClientSession(cookie_jar=cookie_jar)
         self.client.set_http_session(self._http_session)
 
+        # Anything but a verdict on the credentials must end in
+        # ConfigEntryNotReady: HA retries that on its own backoff, while any
+        # other exception is a permanent SETUP_ERROR that only a manual reload
+        # clears. DNS that is not up yet at boot was enough to get there.
         try:
             await self._login_silent()
         except MfaRequired as err:
@@ -840,12 +938,17 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) from err
         except (AuthenticationError, RateLimitedError) as err:
             raise ConfigEntryAuthFailed(str(err)) from err
-        except TransientAPIError as err:
-            # Arlo's edge blocked us rather than answering. The credentials
-            # are untested, so this is not a reauth — ask HA to retry setup.
-            raise ConfigEntryNotReady(str(err)) from err
+        except ARLO_UNREACHABLE as err:
+            # Arlo was not reached, or answered without a verdict. The
+            # credentials are untested, so this is not a reauth.
+            raise ConfigEntryNotReady(f"Arlo login failed: {err!r}") from err
 
-        self._devices = await self.client.get_devices()
+        try:
+            self._devices = await self.client.get_devices()
+        except (*ARLO_UNREACHABLE, SessionExpiredError) as err:
+            # A token rejected seconds after it was issued is Arlo's
+            # problem, not the credentials': the next attempt logs in anew.
+            raise ConfigEntryNotReady(f"Arlo device discovery failed: {err!r}") from err
 
         # Collect every distinct xCloudId — accounts with cameras on
         # multiple base stations need a subscription per base or events
@@ -1168,20 +1271,36 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 loggable(payload, 500),
             )
 
-    async def _store_snapshot(self, device_id: str, url: str) -> None:
-        """Record, cache, archive a snapshot URL and refresh the entities.
+    def _media_lock(self, device_id: str) -> asyncio.Lock:
+        return self._media_locks.setdefault(device_id, asyncio.Lock())
+
+    def _fetch_media_in_background(self, work: Coroutine[Any, Any, None], name: str) -> None:
+        """Run media downloads off the event pipeline.
+
+        The MQTT listen loop awaits each handler before it reads the next
+        packet, so a handler that downloaded a clip held up every other
+        camera's motion, a doorbell press, a mode change: for as long as the
+        download took, up to aiohttp's five-minute default (review I5).
+        """
+        self.entry.async_create_background_task(self.hass, work, name=f"{DOMAIN}_{name}")
+
+    def _store_snapshot(self, device_id: str, url: str) -> None:
+        """Record a snapshot URL, then cache and archive it in the background.
 
         Shared by both snapshot topics so the two delivery paths cannot
         drift apart.
         """
         self.latest_snapshots[device_id] = url
+        self._fetch_media_in_background(
+            self._download_snapshot(device_id, url), f"snapshot_{device_id}"
+        )
 
-        # Cache bytes immediately — presigned URLs expire.
-        await self._cache_image_bytes(device_id, url)
-        # Archive if configured
-        await self._archive_media(device_id, url, "snapshot", "jpg")
-
-        self._push_to_entities()
+    async def _download_snapshot(self, device_id: str, url: str) -> None:
+        async with self._media_lock(device_id):
+            # Cache bytes first — presigned URLs expire — and show them.
+            await self._cache_image_bytes(device_id, url)
+            self._push_to_entities()
+            await self._archive_media(device_id, url, "snapshot", "jpg")
 
     async def _handle_snapshot(self, topic: str, payload: dict[str, Any]) -> None:
         """Handle snapshot available notification."""
@@ -1194,7 +1313,7 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             snap = SnapshotAvailable.model_validate(properties)
             _LOGGER.debug("Snapshot available for %s", device_id)
-            await self._store_snapshot(device_id, snap.presigned_url)
+            self._store_snapshot(device_id, snap.presigned_url)
         except Exception:
             _LOGGER.warning(
                 "Failed to parse snapshot for %s: %s",
@@ -1213,7 +1332,7 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             snap = LastImageSnapshotAvailable.model_validate(properties)
             _LOGGER.debug("Last-image snapshot available for %s", device_id)
-            await self._store_snapshot(device_id, snap.presigned_url)
+            self._store_snapshot(device_id, snap.presigned_url)
         except Exception:
             _LOGGER.warning(
                 "Failed to parse last-image snapshot for %s: %s",
@@ -1248,59 +1367,26 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if feed_type == "motion":
             try:
                 event = MotionEvent.model_validate(payload)
-                self.motion_events[event.device_id] = event
-                _LOGGER.debug(
-                    "Motion event: device=%s category=%s",
-                    event.device_id,
-                    event.obj_category,
-                )
-
-                # Archive media
-                clip: Path | None = None
-                thumbnail: Path | None = None
-                if event.content_url:
-                    clip = await self._archive_media(
-                        event.device_id,
-                        event.content_url,
-                        f"motion_{(event.obj_category or 'unknown').lower()}",
-                        "mp4",
-                    )
-                if event.thumbnail_url:
-                    await self._cache_image_bytes(event.device_id, event.thumbnail_url)
-                    thumbnail = await self._archive_media(
-                        event.device_id,
-                        event.thumbnail_url,
-                        f"motion_{(event.obj_category or 'unknown').lower()}_thumb",
-                        "jpg",
-                    )
-                    self.latest_thumbnails[event.device_id] = event.thumbnail_url
-
-                # Fire HA event. Arlo's links are presigned: anyone holding
-                # one fetches the clip without credentials, and every event
-                # lands in the recorder database. Only the archived copies
-                # are named here.
-                self.hass.bus.async_fire(
-                    EVENT_MEDIA,
-                    {
-                        "device_id": event.device_id,
-                        "type": "motion",
-                        "category": event.obj_category,
-                        "categories": event.obj_categories,
-                        "duration": event.duration,
-                        "timestamp": event.utc_created_date,
-                        "content_file": str(clip) if clip else None,
-                        "content_media_id": self._media_source_id(clip),
-                        "thumbnail_file": str(thumbnail) if thumbnail else None,
-                        "thumbnail_media_id": self._media_source_id(thumbnail),
-                    },
-                )
-
-                self._push_to_entities()
             except Exception:
                 _LOGGER.warning(
                     "Failed to parse motion event: %s",
                     loggable(payload, 500),
                 )
+                return
+            self.motion_events[event.device_id] = event
+            if event.thumbnail_url:
+                self.latest_thumbnails[event.device_id] = event.thumbnail_url
+            _LOGGER.debug(
+                "Motion event: device=%s category=%s",
+                event.device_id,
+                event.obj_category,
+            )
+            # The detection sensors first: automations key on them and they
+            # need nothing downloaded. The media follows in the background.
+            self._push_to_entities()
+            self._fetch_media_in_background(
+                self._download_motion_media(event), f"motion_media_{event.device_id}"
+            )
 
         elif feed_type == "modeChange":
             try:
@@ -1324,6 +1410,46 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Unknown feed type '%s': %s",
                 feed_type,
                 loggable(payload, 500),
+            )
+
+    async def _download_motion_media(self, event: MotionEvent) -> None:
+        """Cache and archive a motion event's media, then fire eisenberg_media.
+
+        The event fires once the archive is done, as it always has, so its
+        file fields stay filled in.
+        """
+        category = (event.obj_category or "unknown").lower()
+        clip: Path | None = None
+        thumbnail: Path | None = None
+        async with self._media_lock(event.device_id):
+            if event.thumbnail_url:
+                await self._cache_image_bytes(event.device_id, event.thumbnail_url)
+                self._push_to_entities()
+                thumbnail = await self._archive_media(
+                    event.device_id, event.thumbnail_url, f"motion_{category}_thumb", "jpg"
+                )
+            if event.content_url:
+                clip = await self._archive_media(
+                    event.device_id, event.content_url, f"motion_{category}", "mp4"
+                )
+
+            # Arlo's links are presigned: anyone holding one fetches the clip
+            # without credentials, and every event lands in the recorder
+            # database. Only the archived copies are named here.
+            self.hass.bus.async_fire(
+                EVENT_MEDIA,
+                {
+                    "device_id": event.device_id,
+                    "type": "motion",
+                    "category": event.obj_category,
+                    "categories": event.obj_categories,
+                    "duration": event.duration,
+                    "timestamp": event.utc_created_date,
+                    "content_file": str(clip) if clip else None,
+                    "content_media_id": self._media_source_id(clip),
+                    "thumbnail_file": str(thumbnail) if thumbnail else None,
+                    "thumbnail_media_id": self._media_source_id(thumbnail),
+                },
             )
 
     async def _handle_media_upload(self, topic: str, payload: dict[str, Any]) -> None:
@@ -1473,8 +1599,13 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         re-reads it on a timer for exactly this reason (`_refresh_devices`),
         noting that newer devices carry state here and older ones do not.
         """
+        if self._auth_is_dead:
+            return
         try:
-            devices = await self.client.get_devices()
+            devices = await self.call_with_session_retry("get_devices", self.client.get_devices)
+        except ConfigEntryAuthFailed:
+            # The user has been asked to re-authenticate; nothing to read.
+            return
         except Exception:
             _LOGGER.warning("Could not re-read the device list", exc_info=True)
             return
@@ -1595,7 +1726,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Nothing will answer, so don't bother asking.
                 continue
             try:
-                await self.client.request_device_states(base_id)
+                await self.call_with_session_retry(
+                    "request_device_states",
+                    functools.partial(self.client.request_device_states, base_id),
+                )
                 _LOGGER.debug("Requested device states from base station %s", base_id)
             except Exception:
                 _LOGGER.warning(
@@ -1629,7 +1763,12 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Registration only: the device-state pull stays on the health tick,
         since battery and signal change slowly and it is the registration
         that lapses.
+
+        Skipped while the session is known dead: the user has been asked to
+        re-authenticate, and a minute-by-minute call would only fail.
         """
+        if self._auth_is_dead:
+            return
         for device in self._devices:
             if device.is_base_station:
                 await self._register_with_base(device.device_id)
@@ -1640,9 +1779,20 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         The outcome is the base's connectivity: a reply means the hub is
         reachable. A refusal warns once, when the base goes unavailable, not
         on every one-minute ping that follows.
+
+        A rejected token is not the hub's doing. It is re-logged once (see
+        call_with_session_retry), and if the session cannot be recovered the
+        hub keeps the state it had: showing every hub unreachable because Arlo
+        killed the session is what review I3 found.
         """
         try:
-            await self.client.register_event_subscription(base_id)
+            await self.call_with_session_retry(
+                "register_event_subscription",
+                functools.partial(self.client.register_event_subscription, base_id),
+            )
+        except (ConfigEntryAuthFailed, SessionExpiredError) as err:
+            _LOGGER.debug("Not registered with base station %s: %s", base_id, err)
+            return False
         except Exception:
             if self.basestation_connection.get(base_id) == "unavailable":
                 _LOGGER.debug(
@@ -1749,13 +1899,21 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         caller that finds the stream already alive gets True and no side
         effects.
 
-        A failed connect clears the handle again — a half-built stream left
-        in place would make every later caller believe MQTT was connected
-        while no packet ever arrived.
+        A broker that refuses the token (CONNACK 4/5) is Arlo saying what a
+        2015 says on REST, so the token is replaced once, as for any other
+        call, and the connect tried again. Every backoff attempt used to
+        present the dead token again (review I3).
         """
         async with self._mqtt_lock:
             if self._mqtt is not None:
-                return True
+                if self._mqtt.is_alive:
+                    return True
+                # Present but no longer reading: a stream whose listen loop
+                # ended without reporting it. Discard it and build anew
+                # rather than call it connected (review P2).
+                _LOGGER.warning("MQTT stream found dead; reconnecting")
+                stale, self._mqtt = self._mqtt, None
+                await stale.disconnect()
             if not self.client.mqtt_url:
                 return False
             x_cloud_ids = list(dict.fromkeys(d.x_cloud_id for d in self._devices))
@@ -1764,29 +1922,106 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ):
                 return False
 
-            _LOGGER.info("Connecting MQTT")
-            self._mqtt = MQTTEventStream(
-                mqtt_url=self.client.mqtt_url,
-                user_id=self.client.user_id,
-                token=self.client.token,
-                x_cloud_ids=x_cloud_ids,
-                extra_topics=self._mqtt_extra_topics(),
-                http_session=self._http_session,
-            )
-            self._register_mqtt_handlers()
+            token = self.client.token
             try:
-                await self._mqtt.connect()
-            except Exception:
-                _LOGGER.exception("MQTT connect failed")
-                self._mqtt = None
+                return await self._connect_mqtt(x_cloud_ids)
+            except MQTTAuthError as err:
+                _LOGGER.warning("%s", err)
+            try:
+                await self._recover_session("mqtt_connect", token)
+            except ConfigEntryAuthFailed:
                 return False
-            self._log_subscribe_outcome()
-            try:
-                await self._sync_sse()
             except Exception:
-                # The supplement is best-effort; MQTT is up and stays up.
-                _LOGGER.warning("Could not set up the SSE supplement", exc_info=True)
-            return True
+                # Not reached, or an answer we do not model: no verdict, and
+                # the health tick must go on to its other steps (#32). The
+                # next attempt tries again.
+                _LOGGER.warning("MQTT re-login failed; will retry", exc_info=True)
+                return False
+            try:
+                return await self._connect_mqtt(x_cloud_ids)
+            except MQTTAuthError as err:
+                _LOGGER.error("%s, with a token from a fresh login", err)
+                return False
+
+    async def _connect_mqtt(self, x_cloud_ids: list[str]) -> bool:
+        """Build one stream and connect it. Caller holds _mqtt_lock.
+
+        A failed connect clears the handle again — a half-built stream left
+        in place would make every later caller believe MQTT was connected
+        while no packet ever arrived. MQTTAuthError propagates, for
+        _ensure_mqtt to replace the token.
+        """
+        user_id, token, session = self.client.user_id, self.client.token, self._http_session
+        mqtt_url = self.client.mqtt_url
+        if not (user_id and token and session and mqtt_url):
+            return False
+        _LOGGER.info("Connecting MQTT")
+        self._mqtt = MQTTEventStream(
+            mqtt_url=mqtt_url,
+            user_id=user_id,
+            token=token,
+            x_cloud_ids=x_cloud_ids,
+            extra_topics=self._mqtt_extra_topics(),
+            http_session=session,
+        )
+        self._register_mqtt_handlers()
+        try:
+            await self._mqtt.connect()
+        except MQTTAuthError:
+            self._mqtt = None
+            raise
+        except Exception:
+            _LOGGER.exception("MQTT connect failed")
+            self._mqtt = None
+            return False
+        self._log_subscribe_outcome()
+        try:
+            await self._sync_sse()
+        except Exception:
+            # The supplement is best-effort; MQTT is up and stays up.
+            _LOGGER.warning("Could not set up the SSE supplement", exc_info=True)
+        self._set_event_stream_up()
+        if self._mqtt_connected_before:
+            # Run apart from the lock and from whoever reconnected: it is a
+            # handful of REST calls, and the tick must not wait on them.
+            self.entry.async_create_background_task(
+                self.hass,
+                self._resync_after_reconnect(),
+                name=f"{DOMAIN}_resync_after_reconnect",
+            )
+        self._mqtt_connected_before = True
+        return True
+
+    async def _resync_after_reconnect(self) -> None:
+        """Re-read what the stream could not deliver while it was down.
+
+        A mode changed in the Arlo app during the gap left the select, and
+        request_snapshot's standby guard, wrong until the next mode event; a
+        lost `motionDetected: false` left Motion on. The design spec's "On
+        reconnect: re-subscribe, re-fetch device state via REST" (review I6).
+        The siren has no REST read; its next frame corrects it.
+        """
+        for location in list(self.locations.values()):
+            try:
+                state = await self.call_with_session_retry(
+                    "get_active_mode",
+                    functools.partial(self.client.get_active_mode, location.location_id),
+                )
+            except ConfigEntryAuthFailed:
+                return
+            except Exception:
+                _LOGGER.warning(
+                    "Could not re-read the mode of location %s after reconnecting",
+                    location.location_id,
+                    exc_info=True,
+                )
+                continue
+            location.mode_revision = state.revision or location.mode_revision
+            if state.properties is not None:
+                location.set_mode(state.properties.mode, state.properties.custom)
+        await self._bring_up_base_stations()
+        await self._refresh_device_properties()
+        self._push_to_entities()
 
     async def _reconnect_mqtt_with_backoff(self) -> None:
         """Rebuild the dropped stream on an escalating backoff.
@@ -1807,6 +2042,11 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "MQTT still down after %d attempts; the %d-minute health check will keep trying",
             len(MQTT_RECONNECT_BACKOFF),
             int(HEALTH_CHECK_INTERVAL.total_seconds() // 60),
+        )
+        # No longer a blip: the entities' state is frozen, and for a camera
+        # "nothing reported" reads as "all quiet". Say so (review I6).
+        self.async_set_update_error(
+            UpdateFailed(f"Arlo event stream down after {len(MQTT_RECONNECT_BACKOFF)} attempts")
         )
 
     async def _handle_mqtt_disconnect(self, stream: MQTTEventStream) -> None:
@@ -1918,13 +2158,22 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.client.token_needs_refresh():
             _LOGGER.info("Refreshing auth token")
             try:
-                await self._login_silent()
+                await self._login_shared()
             except MfaRequired as err:
                 raise ConfigEntryAuthFailed(
                     "Trust cookie expired — re-authenticate to continue"
                 ) from err
-            except (AuthenticationError, RateLimitedError) as err:
+            except AuthenticationError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
+            except RateLimitedError:
+                # Not a verdict on the credentials either, and a reauth would
+                # stop this tick for good (HA schedules no refresh after
+                # ConfigEntryAuthFailed). The token is still good for a while;
+                # the next try is a whole health interval away.
+                _LOGGER.warning(
+                    "Arlo is rate-limiting logins; keeping the current token "
+                    "and retrying at the next health check"
+                )
             except Exception:
                 # Arlo never answered: a WAF block page, a timeout, a 5xx, a
                 # body in a shape we do not model. None of that is a verdict
@@ -1955,21 +2204,48 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # device list, which only tells us anything if we read it again.
         await self._refresh_device_properties()
 
+        # Last, so every step above has run: with the event stream still
+        # down after this tick's reconnect, the entities are not live, and
+        # HA marks them unavailable until a connect succeeds (review I6).
+        if self._mqtt_expected and self._mqtt is None:
+            raise UpdateFailed("Arlo event stream is down")
         return {}
 
     async def async_shutdown(self) -> None:
-        """Clean shutdown."""
-        if self._reconnect_task is not None:
-            self._reconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reconnect_task
-            self._reconnect_task = None
-        if self._mqtt:
-            await self._mqtt.disconnect()
-            self._mqtt = None
-        if self._sse is not None:
-            await self._sse.stop()
-            self._sse = None
-        if self._http_session:
-            await self._http_session.close()
-            self._http_session = None
+        """Clean shutdown.
+
+        Every step runs whatever happened to the one before: a failing MQTT
+        disconnect used to skip stopping SSE and closing the HTTP session,
+        and fail the unload with it (review P3). The first error still
+        propagates once all of them have run.
+        """
+        async with contextlib.AsyncExitStack() as stack:
+            # Callbacks run last-in, first-out.
+            stack.push_async_callback(self._close_http_session)
+            stack.push_async_callback(self._stop_sse)
+            stack.push_async_callback(self._stop_mqtt)
+            stack.push_async_callback(self._cancel_background_work)
+
+    async def _cancel_background_work(self) -> None:
+        for task in (self._reconnect_task, self._login_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._reconnect_task = None
+        self._login_task = None
+
+    async def _stop_mqtt(self) -> None:
+        stream, self._mqtt = self._mqtt, None
+        if stream is not None:
+            await stream.disconnect()
+
+    async def _stop_sse(self) -> None:
+        sse, self._sse = self._sse, None
+        if sse is not None:
+            await sse.stop()
+
+    async def _close_http_session(self) -> None:
+        session, self._http_session = self._http_session, None
+        if session is not None:
+            await session.close()

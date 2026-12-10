@@ -5,6 +5,86 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Chimes are no longer set up as cameras.** An Arlo Chime 2 (AC2001A,
+  deviceType `chime`) fell into the camera list and got a camera, snapshot
+  button, spotlight, battery and motion/person/vehicle/animal sensors, none
+  of which it has; its startup snapshot request was answered with Arlo error
+  4000 ("Resource not found"). A chime now gets only its siren, signal
+  strength and connectivity, and the leftover entities are removed from the
+  entity registry.
+
+## 0.9.4 — 2026-12-10
+
+### Fixed
+
+- **Motion events were dropped while a custom mode was active.** A motion
+  notification names the running mode the same way the mode-change
+  notification does, as the custom mode's key, but it was checked against
+  the three standard modes only. It failed to parse, so the Person, Vehicle
+  and Animal sensors never fired, no clip or thumbnail was archived and no
+  `eisenberg_media` event was sent for as long as the custom mode ran.
+- **Setup gave up for good when Arlo could not be reached at boot.** A
+  network error (DNS not up yet, a dropped connection, a timeout) during the
+  login, or any failure of the device discovery, left the integration in
+  "Failed to set up" until it was reloaded by hand. Home Assistant now
+  retries the setup on its own.
+- **A server error or a rate limit during the token refresh no longer asks
+  for re-authentication.** Only Arlo's answer for rejected credentials (401)
+  counts as a verdict on them now; any other login error, and a rate limit,
+  is retried at the next health check. Asking for a reauth also stopped the
+  health check until the user acted, and with it the token refresh, the MQTT
+  reconnect and the base-station renewal.
+- **Re-authentication and setup dialogs survive a passing network error.**
+  Past the first step, a network error or Arlo's block page ended the dialog
+  with "Unknown error occurred", and in the middle of the verification the
+  user had to start over and get a new push or code. The step now shows
+  "Cannot connect to Arlo servers" and can be submitted again. A dialog
+  closed halfway through also no longer leaves its connection open.
+- **A session killed by Arlo is replaced at once, not up to 90 minutes
+  later.** When Arlo invalidates the session (typically after a login
+  elsewhere), the one-minute base-station renewal, the device refresh, the
+  MQTT reconnect and the SSE supplement kept presenting the dead token, and
+  only an entity command or the token's age led to a new login.
+  Meanwhile every base station showed as disconnected and its registration
+  lapsed. All of them now log in again once, the same way entity commands
+  do, and the renewal pauses while the user is asked to re-authenticate.
+- **Concurrent requests share one re-login.** Opening several cameras right
+  after a session was killed started one full login per camera, the burst
+  of logins that can get an account rate-limited.
+- **Entities go unavailable when the event stream is down for good, and
+  catch up when it comes back.** A broker that stayed unreachable after the
+  quick reconnect attempts left every entity "available" with frozen state,
+  which for a camera reads as "all quiet". Entities now turn unavailable
+  once those attempts are spent, and while a health check cannot reconnect.
+  After any reconnect the security mode, the base-station state and the
+  device properties are read again, so a mode changed in the Arlo app
+  during the gap no longer stays wrong in the mode select until the next
+  change.
+- **A stalled MQTT handshake no longer freezes the integration.** The
+  connect waited forever for the broker's answer. A connection that died
+  mid-handshake hung setup, or stopped the health check and every later
+  reconnect for good. The broker now gets 90 seconds, the same limit as
+  for a connected stream.
+- **The event stream no longer dies silently.** An unexpected error while
+  reading it ended the reader without a word, and the integration stayed
+  deaf until reloaded. It now reconnects, and a single malformed message is
+  dropped on its own.
+- **Unloading no longer fails on a connection the broker already dropped**,
+  and every teardown step runs even if one fails, so the HTTP session is
+  always closed.
+- **Media downloads no longer hold up every other event.** On each motion
+  event the clip and the thumbnail were downloaded before the Person,
+  Vehicle and Animal sensors turned on, and the event stream read nothing
+  else meanwhile: another camera's motion, a doorbell press or a mode change
+  waited for the download, up to five minutes when Arlo's storage was slow.
+  The sensors now update at once, and the downloads (snapshots included)
+  run in the background, in order for each camera. `eisenberg_media` still
+  fires once the archive is written.
+
 ## 0.9.3 — 2026-11-20
 
 ### Fixed

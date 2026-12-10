@@ -29,13 +29,21 @@ be why the first one happened at all.
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
 from custom_components.eisenberg.coordinator import EisenbergCoordinator
-from eisenberg import AuthenticationError, MfaRequired, RateLimitedError, SessionExpiredError
+from eisenberg import (
+    AuthenticationError,
+    AuthServiceError,
+    MfaRequired,
+    RateLimitedError,
+    SessionExpiredError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -55,14 +63,18 @@ def _coordinator(login_error: BaseException | None = None) -> Any:
     coord.entry = _Entry()  # type: ignore[assignment]
     coord.data = {}
     coord.logins = 0
-    # __init__ is bypassed above; this is the one flag call_with_session_retry
-    # reads before it does anything else.
+    # __init__ is bypassed above; these are what call_with_session_retry reads.
     coord._auth_is_dead = False
+    coord._login_task = None
+    coord.client = SimpleNamespace(token="TOKEN-0")
 
     async def _login_silent() -> None:
         coord.logins += 1
+        # Let concurrent callers pile up behind the login in flight.
+        await asyncio.sleep(0)
         if login_error is not None:
             raise login_error
+        coord.client.token = f"TOKEN-{coord.logins}"
 
     coord._login_silent = _login_silent  # type: ignore[method-assign]
     return coord
@@ -83,8 +95,11 @@ class TestAuthFailureReachesTheUser:
             AuthenticationError("Trusted startAuth failed: 9303"),
             MfaRequired(factors=[]),
             RateLimitedError("Too many requests"),
+            # No verdict, but no working token left either: one more login per
+            # call that comes along is the #35 lockout all over again.
+            AuthServiceError("Auth failed: 500 9999 oops"),
         ],
-        ids=["startauth-9303", "mfa-required", "rate-limited"],
+        ids=["startauth-9303", "mfa-required", "rate-limited", "auth-service-error"],
     )
     async def test_a_dead_session_starts_a_reauth_flow(self, error: BaseException) -> None:
         """Whatever the caller, the user has to be told the account needs them."""
@@ -130,3 +145,60 @@ class TestAuthFailureReachesTheUser:
         with pytest.raises(TransientAPIError):
             await coord.call_with_session_retry("start_stream", _op([]))
         assert coord.entry.reauth_started == 0
+
+
+class TestOneReloginForEveryone:
+    """Review P6: concurrent rejections each ran their own full login.
+
+    Opening three cameras right after Arlo killed the session gave three 2015s
+    and three four-request logins side by side: the login burst #35 warns
+    about.
+    """
+
+    @staticmethod
+    def _op_rejecting(coord: Any, dead_token: str) -> Callable[[], Awaitable[str]]:
+        async def op() -> str:
+            token = coord.client.token
+            await asyncio.sleep(0)
+            if token == dead_token:
+                raise SessionExpiredError("Invalid Token")
+            return token
+
+        return op
+
+    async def test_concurrent_rejections_share_one_login(self) -> None:
+        coord = _coordinator()
+        results = await asyncio.gather(
+            *(
+                coord.call_with_session_retry("start_stream", self._op_rejecting(coord, "TOKEN-0"))
+                for _ in range(3)
+            )
+        )
+        assert coord.logins == 1
+        assert results == ["TOKEN-1"] * 3
+
+    async def test_a_token_already_replaced_is_not_replaced_again(self) -> None:
+        """The call was rejected for a token someone else has since swapped."""
+        coord = _coordinator()
+
+        async def op() -> str:
+            if coord.client.token == "TOKEN-0":
+                coord.client.token = "TOKEN-fresh"  # the tick refreshed meanwhile
+                raise SessionExpiredError("Invalid Token")
+            return coord.client.token
+
+        assert await coord.call_with_session_retry("start_stream", op) == "TOKEN-fresh"
+        assert coord.logins == 0
+
+    async def test_a_failed_shared_login_fails_every_waiter_once(self) -> None:
+        coord = _coordinator(login_error=MfaRequired(factors=[]))
+        results = await asyncio.gather(
+            *(
+                coord.call_with_session_retry("start_stream", self._op_rejecting(coord, "TOKEN-0"))
+                for _ in range(3)
+            ),
+            return_exceptions=True,
+        )
+        assert all(isinstance(r, ConfigEntryAuthFailed) for r in results)
+        assert coord.logins == 1
+        assert coord.entry.reauth_started == 1
